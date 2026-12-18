@@ -1,0 +1,719 @@
+#!/usr/bin/env bash
+# larp2ez - the auto Gentoo installer
+# larp 2 -> larptoo -> gentoo. and ez.
+#
+# Run it as root from a Gentoo live ISO (LiveGUI or minimal), booted in UEFI mode.
+# It WIPES the disk you pick. You get one big confirmation before anything happens.
+
+set -Eeuo pipefail
+trap 'echo "💀 larp2ez died at line $LINENO: $BASH_COMMAND (exit $?)" >&2' ERR
+
+VERSION="0.2.3"
+MNT="/mnt/gentoo"
+MIRROR="https://distfiles.gentoo.org"
+LOG="/tmp/larp2ez.log"
+STATE_REL="root/.larp2ez"          # progress + saved answers, inside the new system
+
+# answers (filled by --config, prompts, or a --resume state file)
+DISK="" INIT="" DESKTOP="" SWAP_GB="" HOSTNAME_="" USERNAME=""
+# shellcheck disable=SC2034  # ROOT_HASH/USER_HASH are set + read through name indirection
+TIMEZONE="" LOCALE="" KEYMAP="" BINHOST="" ROOT_HASH="" USER_HASH=""
+P_EFI="" P_SWAP="" P_ROOT=""
+
+# flags
+CONFIG_IN="" SAVE_CONFIG="" RESUME=0 RESUME_PART="" ASSUME_YES=0 KILL_GUI=""
+
+# ---------- pretty output ----------
+if [[ -t 1 ]]; then
+  G=$'\e[1;32m'; Y=$'\e[1;33m'; R=$'\e[1;31m'; B=$'\e[1;35m'; N=$'\e[0m'
+else
+  G=""; Y=""; R=""; B=""; N=""
+fi
+say()  { printf '%s==>%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '%s!!%s  %s\n' "$Y" "$N" "$*" >&2; }
+die()  { printf '%sxx%s  %s\n' "$R" "$N" "$*" >&2; exit 1; }
+
+banner() {
+  cat <<EOF
+${B}
+  _                 ___
+ | |   __ _ _ _ _ _|_  )___ ______
+ | |__/ _\` | '_| '_ \/ // -_)_ /
+ |____\__,_|_| | .__/___\___/__|
+               |_|   v${VERSION}
+${N}  putting on the larp hat so you don't have to
+EOF
+}
+
+usage() {
+  cat <<EOF
+larp2ez ${VERSION} - auto Gentoo installer
+
+usage:
+  sudo ./larp2ez                         ask everything, then install
+  sudo ./larp2ez --save-config my.conf   ask everything, save the answers, then install
+  sudo ./larp2ez --config my.conf        use saved answers (only asks what's missing)
+  sudo ./larp2ez --config my.conf --yes  same, and skip the "type the disk name" check
+  sudo ./larp2ez --resume [/dev/sdXN]    continue an install that died halfway
+
+options:
+  -c, --config FILE        load answers from FILE (KEY=value lines)
+  -s, --save-config FILE   save your answers to FILE (passwords are never saved)
+  -r, --resume [PART]      pick up where a failed run stopped. finds the root
+                           partition by its "gentoo" label, or pass it yourself
+  -y, --yes                don't ask for the wipe confirmation (careful!)
+  -h, --help               this
+  -v, --version            version
+
+config keys:
+  DISK INIT DESKTOP SWAP_GB HOSTNAME USERNAME TIMEZONE LOCALE KEYMAP BINHOST
+  optional: ROOT_HASH USER_HASH  (from: openssl passwd -6)
+
+Run from a Gentoo live ISO in UEFI mode. Log goes to ${LOG}.
+EOF
+}
+
+# ---------- helpers ----------
+ask() { # ask VAR "question" "default"  (skips if VAR already has a value)
+  local __var=$1 __q=$2 __def=${3:-} __ans
+  if [[ -n ${!__var:-} ]]; then
+    printf '%s?%s %s: %s %s(from config)%s\n' "$B" "$N" "$__q" "${!__var}" "$Y" "$N"
+    return 0
+  fi
+  if [[ -n $__def ]]; then
+    read -rp "$(printf '%s?%s %s [%s]: ' "$B" "$N" "$__q" "$__def")" __ans </dev/tty
+  else
+    read -rp "$(printf '%s?%s %s: ' "$B" "$N" "$__q")" __ans </dev/tty
+  fi
+  printf -v "$__var" '%s' "${__ans:-$__def}"
+}
+
+clean_pass() { # strip CR + bracketed-paste junk that some terminals sneak in
+  local s=$1
+  s=${s//$'\r'/}
+  s=${s//$'\e[200~'/}
+  s=${s//$'\e[201~'/}
+  printf '%s' "$s"
+}
+
+ask_pass() { # ask_pass VAR "who"  (empty result = set it at the end with passwd)
+  local __var=$1 __who=$2 p1 p2 tries=0
+  if [[ -n ${!__var:-} ]]; then
+    printf '%s?%s password for %s: %s(hash from config)%s\n' "$B" "$N" "$__who" "$Y" "$N"
+    return 0
+  fi
+  printf '%s(typing is invisible, that is normal. just type and hit enter)%s\n' "$Y" "$N"
+  while true; do
+    IFS= read -rsp "$(printf '%s?%s password for %s: ' "$B" "$N" "$__who")" p1 </dev/tty; echo
+    IFS= read -rsp "$(printf '%s?%s same password again: ' "$B" "$N")" p2 </dev/tty; echo
+    p1=$(clean_pass "$p1"); p2=$(clean_pass "$p2")
+    if [[ -z $p1 ]]; then
+      warn "password was empty"
+    elif [[ $p1 == "$p2" ]]; then
+      break
+    else
+      warn "didn't match (first was ${#p1} chars, second was ${#p2} chars)"
+    fi
+    tries=$((tries + 1))
+    if ((tries >= 3)); then
+      warn "skipping for now, you'll set the $__who password at the end of the install"
+      printf -v "$__var" '%s' ""
+      return 0
+    fi
+  done
+  # store only the hash, never the plain password
+  printf -v "$__var" '%s' "$(printf '%s' "$p1" | openssl passwd -6 -stdin)"
+}
+
+load_config() { # load_config FILE  - plain KEY=value parser, never executes the file
+  local file=$1 line key val n=0
+  [[ -r $file ]] || die "can't read config file: $file"
+  while IFS= read -r line || [[ -n $line ]]; do
+    n=$((n + 1))
+    line=${line%$'\r'}
+    [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+    if [[ ! $line =~ ^[[:space:]]*([A-Z_]+)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+      warn "$file:$n: ignoring line (expected KEY=value)"
+      continue
+    fi
+    key=${BASH_REMATCH[1]}
+    val=${BASH_REMATCH[2]}
+    val=${val%"${val##*[![:space:]]}"}            # trim trailing spaces
+    if [[ $val =~ ^\"(.*)\"$ || $val =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}; fi
+    case $key in
+      DISK|INIT|DESKTOP|SWAP_GB|USERNAME|TIMEZONE|LOCALE|KEYMAP|BINHOST|ROOT_HASH|USER_HASH)
+        printf -v "$key" '%s' "$val" ;;
+      HOSTNAME) HOSTNAME_=$val ;;
+      *) warn "$file:$n: unknown key '$key', ignoring" ;;
+    esac
+  done <"$file"
+}
+
+save_config() { # save_config FILE  - answers only, never passwords
+  local file=$1
+  {
+    echo "# larp2ez ${VERSION} config, made $(date '+%Y-%m-%d %H:%M')"
+    echo "# use it with: sudo ./larp2ez --config $(basename "$file")"
+    echo "# passwords aren't saved. add ROOT_HASH= / USER_HASH= (openssl passwd -6) for a no-prompt run"
+    printf 'DISK="%s"\nINIT="%s"\nDESKTOP="%s"\nSWAP_GB="%s"\nHOSTNAME="%s"\n' \
+      "$DISK" "$INIT" "$DESKTOP" "$SWAP_GB" "$HOSTNAME_"
+    printf 'USERNAME="%s"\nTIMEZONE="%s"\nLOCALE="%s"\nKEYMAP="%s"\nBINHOST="%s"\n' \
+      "$USERNAME" "$TIMEZONE" "$LOCALE" "$KEYMAP" "$BINHOST"
+  } >"$file"
+  say "saved your answers to $file"
+}
+
+validate_answers() {
+  [[ $INIT == openrc || $INIT == systemd ]] || die "init has to be openrc or systemd (got '$INIT')"
+  case $DESKTOP in
+    none|kde|xfce) ;;
+    gnome) if [[ $INIT == openrc ]]; then
+             warn "GNOME on Gentoo needs systemd, switching init to systemd"
+             INIT=systemd
+           fi ;;
+    *) die "desktop has to be none, kde, gnome or xfce (got '$DESKTOP')" ;;
+  esac
+  [[ $SWAP_GB =~ ^[0-9]+$ ]] || die "swap has to be a number (got '$SWAP_GB')"
+  [[ $USERNAME =~ ^[a-z_][a-z0-9_-]*$ ]] || die "username has to be lowercase letters/numbers (got '$USERNAME')"
+  [[ $HOSTNAME_ =~ ^[A-Za-z0-9-]+$ ]] || die "hostname can only have letters, numbers and dashes (got '$HOSTNAME_')"
+  [[ -f /usr/share/zoneinfo/$TIMEZONE ]] || warn "couldn't find $TIMEZONE on the ISO, using it anyway"
+}
+
+fetch() { # fetch URL OUTFILE
+  if command -v curl >/dev/null; then curl -fL --retry 3 -o "$2" "$1"
+  else wget -q --show-progress -O "$2" "$1"; fi
+}
+
+fetch_stdout() {
+  if command -v curl >/dev/null; then curl -fsL --retry 3 "$1"
+  else wget -qO- "$1"; fi
+}
+
+part_name() { # part_name /dev/sda 1 -> /dev/sda1, /dev/nvme0n1 1 -> /dev/nvme0n1p1
+  if [[ $1 =~ (nvme|mmcblk|loop) ]]; then echo "${1}p$2"; else echo "${1}$2"; fi
+}
+
+mount_once() { # mount_once <mount args...> TARGET  - skip if TARGET is already a mountpoint
+  local target=${*: -1}
+  mountpoint -q "$target" 2>/dev/null && return 0
+  mount "$@"
+}
+
+cleanup() {
+  if mountpoint -q "$MNT" 2>/dev/null; then
+    umount -R "$MNT" 2>/dev/null || umount -Rl "$MNT" 2>/dev/null || true
+  fi
+}
+
+# ---------- steps (each one is marked done on the new disk, so --resume can skip it) ----------
+done_dir() { echo "$MNT/$STATE_REL/done"; }
+
+step() { # step NAME FUNCTION
+  local name=$1 fn=$2
+  if [[ -f $(done_dir)/$name ]]; then
+    say "skipping '$name' (already done)"
+    return 0
+  fi
+  "$fn"
+  mkdir -p "$(done_dir)"
+  touch "$(done_dir)/$name"
+}
+
+write_state() { # remember answers + partitions on the new disk for --resume
+  mkdir -p "$MNT/$STATE_REL"
+  chmod 700 "$MNT/$STATE_REL"
+  # plain VAR=value lines (not declare -p) so sourcing it inside a function sets globals
+  local v
+  for v in INIT DESKTOP SWAP_GB HOSTNAME_ USERNAME TIMEZONE LOCALE KEYMAP BINHOST \
+           ROOT_HASH USER_HASH DISK P_EFI P_SWAP P_ROOT; do
+    printf '%s=%q\n' "$v" "${!v}"
+  done >"$MNT/$STATE_REL/config"
+  chmod 600 "$MNT/$STATE_REL/config"
+}
+
+do_stage3() {
+  say "finding the latest $INIT stage3"
+  local latest_url stage_path stage_file stage_url expected actual
+  latest_url="$MIRROR/releases/amd64/autobuilds/latest-stage3-amd64-${INIT}.txt"
+  stage_path=$(fetch_stdout "$latest_url" | grep -E '^[0-9]+T[0-9]+Z/stage3-.*\.tar\.xz' | awk '{print $1}' | head -1)
+  [[ -n $stage_path ]] || die "couldn't figure out the latest stage3 from $latest_url"
+  stage_file=$(basename "$stage_path")
+  stage_url="$MIRROR/releases/amd64/autobuilds/$stage_path"
+
+  say "downloading $stage_file"
+  cd "$MNT"
+  fetch "$stage_url" "$stage_file"
+  fetch "$stage_url.DIGESTS" "$stage_file.DIGESTS"
+
+  say "checking the checksum"
+  # DIGESTS lists BLAKE2B *and* SHA512 (both 128 hex chars), so only read
+  # the line that sits under the "# SHA512 HASH" header
+  expected=$(awk -v f="$stage_file" '
+    /^# SHA512 HASH/ { s = 1; next }
+    /^#/             { s = 0 }
+    s && $2 == f     { print $1; exit }
+  ' "$stage_file.DIGESTS")
+  [[ -n $expected ]] || die "no SHA512 for $stage_file in the DIGESTS file"
+  actual=$(sha512sum "$stage_file" | awk '{print $1}')
+  [[ $expected == "$actual" ]] || die "checksum mismatch! download is corrupted or tampered with"
+  say "checksum good ✅"
+
+  say "extracting stage3"
+  tar xpf "$stage_file" --xattrs-include='*.*' --numeric-owner -C "$MNT"
+  rm -f "$stage_file" "$stage_file.DIGESTS"
+  cd /
+}
+
+do_makeconf() {
+  say "writing make.conf"
+  local mc="$MNT/etc/portage/make.conf" cpus mem_mb jobs pkg_jobs
+  sed -i 's/^COMMON_FLAGS=.*/COMMON_FLAGS="-march=native -O2 -pipe"/' "$mc"
+
+  # pick job counts from CPU *and* RAM, so 4GB laptops don't drown in swap.
+  # rule of thumb: ~1.5 GiB of RAM per compile job (big C++ like kwin eats a lot)
+  cpus=$(nproc)
+  mem_mb=$(awk '/^MemTotal:/ {printf "%d", $2 / 1024}' /proc/meminfo)
+  jobs=$(( mem_mb / 1536 ))
+  (( jobs < 1 )) && jobs=1
+  (( jobs > cpus )) && jobs=$cpus
+  if (( mem_mb >= 12000 )); then pkg_jobs=2; else pkg_jobs=1; fi
+  say "${cpus} CPU threads, $(( mem_mb / 1024 )) GiB RAM -> make -j${jobs}, ${pkg_jobs} package(s) at a time"
+
+  cat >>"$mc" <<EOF
+
+# ---- added by larp2ez ----
+MAKEOPTS="-j${jobs} -l${cpus}"
+EMERGE_DEFAULT_OPTS="--jobs=${pkg_jobs} --load-average=${cpus}"
+ACCEPT_LICENSE="-* @FREE @BINARY-REDISTRIBUTABLE"
+GRUB_PLATFORMS="efi-64"
+EOF
+  # quieter wget progress (one dot per chunk instead of a wall of dots in the log)
+  cat >>"$mc" <<'EOF'
+FETCHCOMMAND="wget -t 3 -T 60 --passive-ftp --progress=dot:mega -O \"\${DISTDIR}/\${FILE}\" \"\${URI}\""
+RESUMECOMMAND="wget -c -t 3 -T 60 --passive-ftp --progress=dot:mega -O \"\${DISTDIR}/\${FILE}\" \"\${URI}\""
+EOF
+  if [[ $BINHOST == y* ]]; then
+    echo 'FEATURES="${FEATURES} getbinpkg binpkg-request-signature"' >>"$mc"
+  fi
+
+  mkdir -p "$MNT/etc/portage/package.use"
+  echo "sys-kernel/installkernel dracut grub" >"$MNT/etc/portage/package.use/installkernel"
+  # LLVM 23 libclc vs mesa wanting libclc 22 = slot conflict. keep libclc on 22 until mesa catches up
+  mkdir -p "$MNT/etc/portage/package.mask"
+  echo ">=llvm-runtimes/libclc-23" >"$MNT/etc/portage/package.mask/larp2ez-libclc"
+}
+
+do_fstab() {
+  say "writing fstab"
+  {
+    echo "# generated by larp2ez"
+    echo "UUID=$(blkid -s UUID -o value "$P_EFI")  /efi  vfat  umask=0077  0 2"
+    [[ -n $P_SWAP ]] && echo "UUID=$(blkid -s UUID -o value "$P_SWAP")  none  swap  sw  0 0"
+    echo "UUID=$(blkid -s UUID -o value "$P_ROOT")  /     ext4  defaults,noatime  0 1"
+  } >"$MNT/etc/fstab"
+}
+
+prepare_chroot() {
+  say "getting ready to chroot"
+  cp --dereference /etc/resolv.conf "$MNT/etc/"
+  mount_once --types proc /proc "$MNT/proc"
+  if ! mountpoint -q "$MNT/sys"; then mount --rbind /sys "$MNT/sys"; mount --make-rslave "$MNT/sys"; fi
+  if ! mountpoint -q "$MNT/dev"; then mount --rbind /dev "$MNT/dev"; mount --make-rslave "$MNT/dev"; fi
+  if ! mountpoint -q "$MNT/run"; then mount --bind /run "$MNT/run"; mount --make-slave "$MNT/run"; fi
+}
+
+write_chroot_script() {
+  cat >"$MNT/$STATE_REL/chroot.sh" <<'CHROOT'
+#!/bin/bash
+set -euo pipefail
+set +u; source /etc/profile; set -u
+source /root/.larp2ez/config
+G=$'\e[1;32m'; N=$'\e[0m'
+say() { printf '%s==>%s [chroot] %s\n' "$G" "$N" "$*"; }
+DONE=/root/.larp2ez/done
+mkdir -p "$DONE"
+
+step() { # step NAME FUNCTION
+  if [[ -f $DONE/$1 ]]; then say "skipping '$1' (already done)"; return 0; fi
+  "$2"
+  touch "$DONE/$1"
+}
+
+EM=(emerge --quiet-build=y --autounmask-continue=y)
+
+s_sync() {
+  say "syncing the gentoo repo"
+  emerge-webrsync
+  if [[ $BINHOST == y* ]]; then
+    say "setting up binhost signature keys"
+    getuto
+  fi
+}
+
+pick_profile() { # pick_profile <suffix regex> -> sets newest matching profile
+  local p
+  p=$(eselect profile list | awk '{print $2}' | grep -E "^default/linux/amd64/[0-9.]+$1\$" | tail -1)
+  [[ -n $p ]] || { echo "no profile matching '$1'" >&2; return 1; }
+  say "profile: $p"
+  eselect profile set "$p"
+}
+
+s_profile() {
+  case "$DESKTOP-$INIT" in
+    none-openrc)    pick_profile "" ;;
+    none-systemd)   pick_profile "/systemd" ;;
+    kde-openrc)     pick_profile "/desktop/plasma" ;;
+    kde-systemd)    pick_profile "/desktop/plasma/systemd" ;;
+    gnome-systemd)  pick_profile "/desktop/gnome/systemd" ;;
+    xfce-openrc)    pick_profile "/desktop" ;;
+    xfce-systemd)   pick_profile "/desktop/systemd" ;;
+  esac
+}
+
+s_locale() {
+  say "timezone + locale"
+  ln -sf "../usr/share/zoneinfo/$TIMEZONE" /etc/localtime
+  grep -qxF "$LOCALE ${LOCALE#*.}" /etc/locale.gen || echo "$LOCALE ${LOCALE#*.}" >>/etc/locale.gen
+  locale-gen
+  eselect locale set "${LOCALE/UTF-8/utf8}" || true
+  env-update
+  set +u; source /etc/profile; set -u
+}
+
+s_world() {
+  say "updating @world (this is the long part, go touch grass 🌱)"
+  "${EM[@]}" --update --deep --newuse @world
+}
+
+s_kernel() {
+  say "kernel + firmware + bootloader bits"
+  "${EM[@]}" --noreplace sys-kernel/linux-firmware sys-boot/grub sys-kernel/installkernel
+  "${EM[@]}" --noreplace sys-kernel/gentoo-kernel-bin
+}
+
+s_tools() {
+  say "system tools"
+  "${EM[@]}" --noreplace net-misc/networkmanager app-admin/sudo net-misc/chrony sys-fs/dosfstools app-editors/nano
+}
+
+s_services() {
+  say "hostname, keymap, services"
+  echo "$HOSTNAME_" >/etc/hostname
+  if [[ $INIT == openrc ]]; then
+    echo "hostname=\"$HOSTNAME_\"" >/etc/conf.d/hostname
+    sed -i "s/^keymap=.*/keymap=\"$KEYMAP\"/" /etc/conf.d/keymaps
+    "${EM[@]}" --noreplace app-admin/sysklogd
+    rc-update add sysklogd default || true
+    rc-update add NetworkManager default || true
+    rc-update add chronyd default || true
+  else
+    echo "KEYMAP=$KEYMAP" >/etc/vconsole.conf
+    systemd-machine-id-setup
+    systemctl enable NetworkManager
+    systemctl enable chronyd
+    systemctl preset-all --preset-mode=enable-only || true
+  fi
+}
+
+s_desktop() {
+  [[ $DESKTOP == none ]] && return 0
+  say "installing desktop: $DESKTOP (grab a snack 🍿)"
+  local dm
+  case $DESKTOP in
+    kde)   "${EM[@]}" --noreplace kde-plasma/plasma-meta kde-apps/konsole kde-apps/dolphin; dm=sddm ;;
+    gnome) "${EM[@]}" --noreplace gnome-base/gnome-light; dm=gdm ;;
+    xfce)  "${EM[@]}" --noreplace x11-base/xorg-server xfce-base/xfce4-meta x11-terms/xfce4-terminal \
+                      x11-misc/lightdm x11-misc/lightdm-gtk-greeter; dm=lightdm ;;
+  esac
+  if [[ $INIT == systemd ]]; then
+    systemctl enable "$dm"
+  else
+    "${EM[@]}" --noreplace gui-libs/display-manager-init
+    sed -i "s/^DISPLAYMANAGER=.*/DISPLAYMANAGER=\"$dm\"/" /etc/conf.d/display-manager
+    rc-update add dbus default || true
+    rc-update add elogind boot || true
+    rc-update add display-manager default || true
+  fi
+}
+
+set_pw() { # set_pw user hash
+  if [[ -n $2 ]]; then
+    usermod -p "$2" "$1"
+  else
+    say "set the password for $1 now (typing is invisible)"
+    until passwd "$1" </dev/tty; do echo "try again"; done
+  fi
+}
+
+s_users() {
+  say "users"
+  id "$USERNAME" &>/dev/null || useradd -m -G users,wheel,audio,video,usb -s /bin/bash "$USERNAME"
+  set_pw root "$ROOT_HASH"
+  set_pw "$USERNAME" "$USER_HASH"
+}
+
+s_sudo() {
+  say "sudo for the wheel group"
+  # sudo's binpkg doesn't always ship /etc/sudoers.d, so make sure it exists
+  # and that the main sudoers file actually reads it
+  mkdir -p /etc/sudoers.d
+  chmod 750 /etc/sudoers.d
+  grep -qE '^[@#]includedir /etc/sudoers.d' /etc/sudoers || echo '@includedir /etc/sudoers.d' >>/etc/sudoers
+  echo "%wheel ALL=(ALL:ALL) ALL" >/etc/sudoers.d/wheel
+  chmod 440 /etc/sudoers.d/wheel
+  visudo -c >/dev/null || { echo "sudoers check failed, removing wheel rule"; rm -f /etc/sudoers.d/wheel; }
+}
+
+s_grub() {
+  say "installing GRUB"
+  grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=Gentoo
+  # fallback path too, some laptops (looking at you Dell) only boot this
+  grub-install --target=x86_64-efi --efi-directory=/efi --removable
+  grub-mkconfig -o /boot/grub/grub.cfg
+}
+
+step sync     s_sync
+step profile  s_profile
+step locale   s_locale
+step world    s_world
+step kernel   s_kernel
+step tools    s_tools
+step services s_services
+step desktop  s_desktop
+step users    s_users
+step sudo     s_sudo
+step grub     s_grub
+say "chroot done ✅"
+CHROOT
+  chmod 700 "$MNT/$STATE_REL/chroot.sh"
+}
+
+do_chroot() {
+  prepare_chroot
+  write_chroot_script
+  say "entering the chroot"
+  chroot "$MNT" /root/.larp2ez/chroot.sh
+}
+
+# ---------- LiveGUI: kill the desktop to free RAM for compiling ----------
+kill_gui() {
+  pgrep -x 'plasmashell|kwin_wayland|kwin_x11|sddm|gdm|lightdm|Xorg' >/dev/null 2>&1 || return 0
+  local t; t=$(tty </dev/tty 2>/dev/null || true)
+  say "looks like you're on the LiveGUI 🖥️"
+  say "turning off Plasma + the display manager frees up a bunch of RAM for compiling"
+  warn "ONLY say yes if you're in a TTY (Ctrl+Alt+F2). in Konsole it kills your terminal AND larp2ez 💀"
+  if [[ $t != /dev/tty[0-9]* ]]; then
+    warn "you're in a graphical terminal ($t) rn, so I'm skipping this"
+    warn "want it? Ctrl+Alt+F2 → log in as root → run larp2ez from there"
+    return 0
+  fi
+  ask KILL_GUI "turn off the display manager + Plasma? (y/n)" "n"
+  [[ ${KILL_GUI,,} == y* ]] || { say "ok, leaving the desktop on"; return 0; }
+  say "stopping the display manager"
+  if command -v rc-service >/dev/null; then
+    rc-service display-manager stop 2>/dev/null || rc-service sddm stop 2>/dev/null || true
+  elif command -v systemctl >/dev/null; then
+    systemctl stop display-manager 2>/dev/null || true
+  fi
+  say "killing Plasma"
+  pkill -x 'plasmashell|kwin_wayland|kwin_x11|startplasma-wayland|startplasma-x11|Xwayland|Xorg' 2>/dev/null || true
+  sleep 2
+  say "desktop's gone 🫡 $(free -h | awk '/^Mem/{print $7}') RAM free now"
+}
+
+# ---------- preflight ----------
+preflight() {
+  [[ $EUID -eq 0 ]] || die "run me as root (sudo ./larp2ez)"
+  [[ -d /sys/firmware/efi ]] || die "not booted in UEFI mode. reboot the ISO in UEFI mode (larp2ez only does UEFI)"
+  local cmd
+  for cmd in parted mkfs.vfat mkfs.ext4 mkswap blkid tar openssl sha512sum lsblk mountpoint; do
+    command -v "$cmd" >/dev/null || die "missing '$cmd' - are you on the Gentoo live ISO?"
+  done
+  command -v curl >/dev/null || command -v wget >/dev/null || die "need curl or wget"
+  [[ $(uname -m) == x86_64 ]] || die "larp2ez only does amd64 for now"
+  fetch_stdout "$MIRROR/releases/amd64/autobuilds/" >/dev/null 2>&1 \
+    || die "can't reach $MIRROR - check your internet (try: nmtui or net-setup)"
+}
+
+# ---------- fresh install ----------
+fresh_install() {
+  [[ -n $CONFIG_IN ]] && { say "loading answers from $CONFIG_IN"; load_config "$CONFIG_IN"; }
+
+  if [[ -z $DISK ]]; then
+    say "disks on this machine:"
+    lsblk -dpno NAME,SIZE,MODEL,TYPE | grep -E 'disk$' | sed 's/ disk$//'
+    echo
+  fi
+  ask DISK "disk to install to (WILL BE WIPED)" ""
+  [[ -b $DISK ]] || die "$DISK isn't a block device (use the full path, like /dev/sda)"
+  if grep -q "^$DISK" /proc/mounts || lsblk -nro MOUNTPOINT "$DISK" | grep -q .; then
+    die "$DISK (or a partition on it) is mounted. is that the USB you booted from? 💀"
+  fi
+  if lsblk -nro LABEL "$DISK" | grep -qx "Ventoy"; then
+    die "$DISK is your Ventoy drive 💀 pick the laptop's internal disk instead"
+  fi
+
+  ask INIT "init system (openrc/systemd)" "openrc"
+  ask DESKTOP "desktop (none/kde/gnome/xfce)" "none"
+  ask SWAP_GB "swap size in GiB (0 = none)" "4"
+  ask HOSTNAME_ "hostname" "gentoo"
+  ask USERNAME "username" "john"
+  ask TIMEZONE "timezone" "America/New_York"
+  ask LOCALE "locale" "en_US.UTF-8"
+  ask KEYMAP "console keymap" "us"
+  ask BINHOST "use binary packages so you don't compile everything? (y/n)" "y"
+  validate_answers
+
+  [[ -n $SAVE_CONFIG ]] && save_config "$SAVE_CONFIG"
+
+  ask_pass ROOT_HASH "root"
+  ask_pass USER_HASH "$USERNAME"
+
+  # ---------- the big confirmation ----------
+  echo
+  say "here's the plan:"
+  cat <<EOF
+  disk      $DISK ($(lsblk -dno SIZE "$DISK"))  <-- ${R}EVERYTHING ON IT GETS DELETED${N}
+  layout    1 GiB EFI$( ((SWAP_GB > 0)) && echo " + ${SWAP_GB} GiB swap") + ext4 root
+  init      $INIT
+  desktop   $DESKTOP
+  binhost   $BINHOST
+  hostname  $HOSTNAME_
+  user      $USERNAME (in wheel, can sudo)
+  timezone  $TIMEZONE
+  locale    $LOCALE
+EOF
+  echo
+  if ((ASSUME_YES)); then
+    warn "--yes given, skipping the confirmation. wiping $DISK in 5 seconds (Ctrl+C to stop)"
+    sleep 5
+  else
+    local confirm=""
+    ask confirm "type the disk name ($DISK) to start" ""
+    [[ $confirm == "$DISK" ]] || die "didn't match, nothing was touched. stay safe 🫡"
+  fi
+
+  exec > >(tee -a "$LOG") 2>&1
+  trap cleanup EXIT
+
+  # ---------- partition ----------
+  say "wiping and partitioning $DISK"
+  swapoff -a 2>/dev/null || true
+  wipefs -af "$DISK"
+  parted -s "$DISK" mklabel gpt
+  parted -s "$DISK" mkpart EFI fat32 1MiB 1025MiB
+  parted -s "$DISK" set 1 esp on
+  if ((SWAP_GB > 0)); then
+    local swap_end=$((1025 + SWAP_GB * 1024))
+    parted -s "$DISK" mkpart swap linux-swap 1025MiB "${swap_end}MiB"
+    parted -s "$DISK" mkpart root ext4 "${swap_end}MiB" 100%
+    P_EFI=$(part_name "$DISK" 1); P_SWAP=$(part_name "$DISK" 2); P_ROOT=$(part_name "$DISK" 3)
+  else
+    parted -s "$DISK" mkpart root ext4 1025MiB 100%
+    P_EFI=$(part_name "$DISK" 1); P_SWAP=""; P_ROOT=$(part_name "$DISK" 2)
+  fi
+  partprobe "$DISK" 2>/dev/null || true
+  udevadm settle 2>/dev/null || true
+  # wait for the kernel to actually make the partition nodes (nvme/ThinkPads can be slow)
+  local p n=0
+  for p in "$P_EFI" "$P_ROOT" ${P_SWAP:+"$P_SWAP"}; do
+    until [[ -b $p ]]; do
+      ((n++ < 30)) || die "$p never showed up after partitioning. try rebooting the ISO and run larp2ez again"
+      partprobe "$DISK" 2>/dev/null || blockdev --rereadpt "$DISK" 2>/dev/null || true
+      sleep 1
+    done
+  done
+  # nuke old filesystem signatures left on the new partitions
+  for p in "$P_EFI" "$P_ROOT" ${P_SWAP:+"$P_SWAP"}; do wipefs -af "$p" >/dev/null 2>&1 || true; done
+
+  say "formatting"
+  mkfs.vfat -F 32 -n EFI "$P_EFI"
+  [[ -n $P_SWAP ]] && { mkswap -L swap "$P_SWAP"; swapon "$P_SWAP"; }
+  mkfs.ext4 -F -L gentoo "$P_ROOT"
+
+  mkdir -p "$MNT"
+  mount "$P_ROOT" "$MNT"
+  mkdir -p "$MNT/efi"
+  mount "$P_EFI" "$MNT/efi"
+
+  write_state
+  run_steps
+}
+
+# ---------- resume ----------
+resume_install() {
+  exec > >(tee -a "$LOG") 2>&1
+  local part=$RESUME_PART
+  if [[ -z $part ]]; then
+    part=$(blkid -L gentoo 2>/dev/null || true)
+    [[ -n $part ]] || die "couldn't find a partition labeled 'gentoo'. pass it yourself: --resume /dev/sdXN"
+  fi
+  [[ -b $part ]] || die "$part isn't a block device"
+  say "resuming from $part"
+
+  mkdir -p "$MNT"
+  mountpoint -q "$MNT" || mount "$part" "$MNT"
+  trap cleanup EXIT
+  [[ -f $MNT/$STATE_REL/config ]] || die "no larp2ez progress found on $part (was it installed with larp2ez 0.2+?)"
+  # our own file, written by write_state with declare -p
+  # shellcheck disable=SC1090
+  source "$MNT/$STATE_REL/config"
+
+  mkdir -p "$MNT/efi"
+  mountpoint -q "$MNT/efi" || mount "$P_EFI" "$MNT/efi"
+  [[ -n $P_SWAP ]] && { swapon "$P_SWAP" 2>/dev/null || true; }
+
+  if [[ -d $(done_dir) ]]; then
+    say "already done: $(ls "$(done_dir)" | tr '\n' ' ')"
+  fi
+  run_steps
+}
+
+# ---------- shared ----------
+run_steps() {
+  local start
+  start=$(date +%s)
+  step stage3   do_stage3
+  step makeconf do_makeconf
+  step fstab    do_fstab
+  do_chroot
+
+  # done: drop the progress folder (it holds the password hashes)
+  cp "$LOG" "$MNT/var/log/larp2ez.log" 2>/dev/null || true
+  rm -rf "${MNT:?}/$STATE_REL"
+  cleanup
+  trap - EXIT
+  echo
+  say "Gentoo installed in $(( ($(date +%s) - start) / 60 )) min. larp hat successfully equipped 🎩"
+  say "pull the USB and reboot. log in as '$USERNAME'."
+  say "full log saved to /var/log/larp2ez.log on the new system"
+}
+
+main() {
+  while (($#)); do
+    case $1 in
+      -h|--help)        usage; exit 0 ;;
+      -v|--version)     echo "larp2ez ${VERSION}"; exit 0 ;;
+      -c|--config)      CONFIG_IN=${2:?--config needs a file}; shift 2 ;;
+      -s|--save-config) SAVE_CONFIG=${2:?--save-config needs a file}; shift 2 ;;
+      -y|--yes)         ASSUME_YES=1; shift ;;
+      -r|--resume)
+        RESUME=1
+        if [[ ${2:-} == /dev/* ]]; then RESUME_PART=$2; shift; fi
+        shift ;;
+      *) usage; exit 1 ;;
+    esac
+  done
+  if ((ASSUME_YES)) && [[ -z $CONFIG_IN ]]; then
+    die "--yes only works together with --config"
+  fi
+
+  banner
+  preflight
+  kill_gui
+  if ((RESUME)); then resume_install; else fresh_install; fi
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi
