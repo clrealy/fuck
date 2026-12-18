@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 trap 'echo "💀 larp2ez died at line $LINENO: $BASH_COMMAND (exit $?)" >&2' ERR
 
-VERSION="0.2.5"
+VERSION="0.2.6"
 MNT="/mnt/gentoo"
 MIRROR="https://distfiles.gentoo.org"
 LOG="/tmp/larp2ez.log"
@@ -380,7 +380,14 @@ s_locale() {
   set +u; source /etc/profile; set -u
 }
 
+break_cycles() {
+  # docutils -> pillow[truetype] -> harfbuzz -> glib -> docutils = circular dep 🔄
+  # build pillow without truetype first, the real emerge rebuilds it properly later
+  say "breaking the pillow/harfbuzz/glib circular dependency"
+  USE="-truetype" "${EM[@]}" --oneshot --noreplace dev-python/pillow || true
+}
 s_world() {
+  break_cycles
   say "updating @world (this is the long part, go touch grass 🌱)"
   "${EM[@]}" --update --deep --newuse @world
 }
@@ -418,6 +425,7 @@ s_services() {
 s_desktop() {
   [[ $DESKTOP == none ]] && return 0
   say "installing desktop: $DESKTOP (grab a snack 🍿)"
+  break_cycles
   local dm
   case $DESKTOP in
     kde)   "${EM[@]}" --noreplace kde-plasma/plasma-meta kde-apps/konsole kde-apps/dolphin; dm=sddm ;;
@@ -480,6 +488,8 @@ step kernel   s_kernel
 step tools    s_tools
 step services s_services
 step desktop  s_desktop
+# desktop pulled in pillow without truetype to dodge the cycle, now rebuild it the right way
+[[ $DESKTOP != none ]] && { "${EM[@]}" --update --deep --newuse @world || true; }
 step users    s_users
 step sudo     s_sudo
 step grub     s_grub
