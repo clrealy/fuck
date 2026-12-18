@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 trap 'echo "💀 larp2ez died at line $LINENO: $BASH_COMMAND (exit $?)" >&2' ERR
 
-VERSION="0.2.3"
+VERSION="0.2.4"
 MNT="/mnt/gentoo"
 MIRROR="https://distfiles.gentoo.org"
 LOG="/tmp/larp2ez.log"
@@ -498,15 +498,18 @@ do_chroot() {
 # ---------- LiveGUI: kill the desktop to free RAM for compiling ----------
 kill_gui() {
   pgrep -x 'plasmashell|kwin_wayland|kwin_x11|sddm|gdm|lightdm|Xorg' >/dev/null 2>&1 || return 0
-  local t; t=$(tty </dev/tty 2>/dev/null || true)
+  local t; t=$(tty 2>/dev/null || true)
+  [[ $t == /dev/* ]] || t="/dev/$(ps -o tty= -p $$ 2>/dev/null | tr -d ' ')"
   say "looks like you're on the LiveGUI 🖥️"
   say "turning off Plasma + the display manager frees up a bunch of RAM for compiling"
-  warn "ONLY say yes if you're in a TTY (Ctrl+Alt+F2). in Konsole it kills your terminal AND larp2ez 💀"
+  warn "ONLY say yes if you're in a TTY (Ctrl+Alt+F3). in Konsole it kills your terminal AND larp2ez 💀"
   if [[ $t != /dev/tty[0-9]* ]]; then
     warn "you're in a graphical terminal ($t) rn, so I'm skipping this"
-    warn "want it? Ctrl+Alt+F2 → log in as root → run larp2ez from there"
+    warn "want it? hold Ctrl+ALT and press F3 (not F1/F2, Plasma lives there) → log in as root → run larp2ez from there"
+    warn "(if F3 doesn't work try F4, F5 or F6. Ctrl+Alt+F2 or F7 gets you back to Plasma)"
     return 0
   fi
+  say "you're on $t, nice 👍"
   ask KILL_GUI "turn off the display manager + Plasma? (y/n)" "n"
   [[ ${KILL_GUI,,} == y* ]] || { say "ok, leaving the desktop on"; return 0; }
   say "stopping the display manager"
