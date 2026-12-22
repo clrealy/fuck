@@ -1,10 +1,12 @@
 #!/bin/bash
 # Gives OpenCore the graphical Mac-style boot menu. Run this in macOS.
+# Also names the Mac pompompurin.
 # Only touches OpenCore on the internal drive, so the USB stays a working backup.
 # Usage: bash theme.sh [internal EFI partition, default disk0s1]
 set -eu
 part="${1:-disk0s1}"
 want=108
+name=pompompurin
 pb=/usr/libexec/PlistBuddy
 
 die() { echo "$1"; exit 1; }
@@ -63,4 +65,8 @@ cp "$new" "$oc/config.plist"
 sync
 
 echo "Picker: $($pb -c 'Print :Misc:Boot:PickerMode' "$oc/config.plist"), $($pb -c 'Print :Misc:Boot:PickerVariant' "$oc/config.plist")"
+for key in ComputerName LocalHostName HostName; do
+  sudo scutil --set "$key" "$name"
+done
+echo "Hostname: $(scutil --get HostName)"
 echo "Done, reboot to see it. Backup: $backup"
