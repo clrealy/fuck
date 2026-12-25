@@ -1,1 +1,2 @@
-[john](john.png)
+![john](john.png)
+# fuck
